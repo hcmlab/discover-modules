@@ -8,6 +8,10 @@ Speech-to-text with Mistral's open-weight Voxtral models. The recording is split
 * https://huggingface.co/mistralai/Voxtral-Mini-3B-2507
 * https://mistral.ai/news/voxtral, https://arxiv.org/abs/2507.13264
 
+## Changes in 2.2.0
+
+- New option `chunk_seconds` (default 60) to adapt chunk length, alongside `batch_size`, to the available GPU.
+
 ## Changes in 2.1.0
 
 - Long-audio handling rewritten: Silero VAD speech chunks of <= 60 s, transcribed in batches (`batch_size`, default 16)
@@ -75,6 +79,12 @@ processor), not a module error. If a transcript looks too short, rerun with `mod
 - `batch_size`: number of speech chunks transcribed in parallel (default `16`). 16 saturates an RTX 4090 (~95 % GPU
   utilization, ~13 GB allocated by PyTorch; nvidia-smi shows more because PyTorch keeps freed memory reserved). If
   several DISCOVER jobs share one GPU, use 4-8. Results are practically identical for any batch size.
+
+- `chunk_seconds`: maximum length of a speech chunk (default `60`, allowed 5-1800). Chunks are cut only in pauses
+  found by the VAD. Measured on an RTX 4090 (realtime model, 15 min German dialogue): 30/60/120 s gave the same WER;
+  60 s with batch 16 was fastest (RTF 0.025); 120 s batches less well (fewer chunks per batch). Longer chunks give the
+  model more context but need more memory per batch item; keep the 3B model at <= 120 s (very long inputs can make it
+  loop).
 
 - `verbose`: `True` logs resampling and per-chunk transcripts; `False` (default) minimal logging.
 

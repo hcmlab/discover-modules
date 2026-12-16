@@ -27,12 +27,13 @@ _default_options = {
     'prompt': '',
     'transcription_delay_ms': '480',
     'batch_size': '16',
+    'chunk_seconds': '60',
     'compute_type': 'bfloat16',
     'verbose': False,
 }
 
 TARGET_SAMPLE_RATE = 16000
-MAX_CHUNK_SECONDS = 60   # speech chunks from Silero VAD, <= 60 s (sweet spot of the 2026-12-16 batching sweep)
+MAX_CHUNK_SECONDS = 1800  # upper bound for chunk_seconds (3B transcription limit); default 60 s = 2026-12-16 sweep sweet spot
 CHUNK_PAD_SECONDS = 0.2
 
 
@@ -61,11 +62,13 @@ class Voxtral(Processor):
             self.options['language'] = None
         self.options['model'] = MODELS.get(self.options['model'], self.options['model'])
         self.realtime = 'realtime' in self.options['model'].lower()
-        try:
-            self.options['batch_size'] = max(1, int(self.options['batch_size']))
-        except (TypeError, ValueError):
-            log(f"batch_size {self.options['batch_size']!r} is not a number - using {_default_options['batch_size']}")
-            self.options['batch_size'] = int(_default_options['batch_size'])
+        for key, lo, hi in (('batch_size', 1, 1024), ('chunk_seconds', 5, MAX_CHUNK_SECONDS)):
+            try:
+                value = int(float(self.options[key]))
+            except (TypeError, ValueError):
+                log(f"{key} {self.options[key]!r} is not a number - using {_default_options[key]}")
+                value = int(_default_options[key])
+            self.options[key] = min(hi, max(lo, value))
 
         self.options['prompt'] = (self.options['prompt'] or '').strip()
         self.options['transcription_delay_ms'] = int(self.options['transcription_delay_ms'])
@@ -118,7 +121,7 @@ class Voxtral(Processor):
         return BatchFeature(data={**text, **features, 'num_delay_tokens': num_delay_tokens}, tensor_type='pt')
 
     def _transcribe_batch(self, model, processor, audios):
-        """Transcribe a batch of (<= MAX_CHUNK_SECONDS) audio chunks; returns one text per chunk."""
+        """Transcribe a batch of (<= chunk_seconds) audio chunks; returns one text per chunk."""
         import torch
         if self.realtime:
             inputs = self._realtime_inputs(processor, audios)
@@ -149,9 +152,8 @@ class Voxtral(Processor):
         # generous upper bound: ~8 text tokens per second of audio (fast speech is ~4-5)
         return max(256, int(len(audio) / TARGET_SAMPLE_RATE * 8))
 
-    @staticmethod
-    def _vad_chunks(audio):
-        """Silero VAD speech regions merged greedily into chunks <= MAX_CHUNK_SECONDS; cuts only in non-speech.
+    def _vad_chunks(self, audio):
+        """Silero VAD speech regions merged greedily into chunks <= chunk_seconds; cuts only in non-speech.
 
         Short chunks keep the 3B model out of repetition loops on long inputs and allow batching; each chunk
         becomes one annotation with its own start/end time.
@@ -160,7 +162,7 @@ class Voxtral(Processor):
         from silero_vad import load_silero_vad, get_speech_timestamps
         regions = get_speech_timestamps(torch.from_numpy(audio), load_silero_vad(), sampling_rate=TARGET_SAMPLE_RATE,
                                         min_silence_duration_ms=300)
-        max_len, chunks, cur = MAX_CHUNK_SECONDS * TARGET_SAMPLE_RATE, [], None
+        max_len, chunks, cur = self.options['chunk_seconds'] * TARGET_SAMPLE_RATE, [], None
         for r in regions:
             s, e = r['start'], r['end']
             if cur and e - cur[0] <= max_len:
@@ -214,7 +216,7 @@ class Voxtral(Processor):
         chunks = self._vad_chunks(input_audio)
         mode = 'realtime model, offline' if self.realtime else ('instruction mode' if self.options['prompt'] else 'transcription mode')
         bs = self.options['batch_size']
-        log(f'Processing {len(chunks)} speech chunk(s) of <= {MAX_CHUNK_SECONDS}s in batches of {bs} ({mode})...')
+        log(f"Processing {len(chunks)} speech chunk(s) of <= {self.options['chunk_seconds']}s in batches of {bs} ({mode})...")
         segments = []
         for i in range(0, len(chunks), bs):
             batch = chunks[i:i + bs]
