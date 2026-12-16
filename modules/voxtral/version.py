@@ -3,12 +3,12 @@
 Author:
     Tobias Hallmen <tobias.hallmen@uni-a.de>
 Date:
-    11.08.2025
+    11.08.2025, updated 14.12.2026
 
 """
 # We follow Semantic Versioning (https://semver.org/)
-_MAJOR_VERSION = '1'
-_MINOR_VERSION = '1'
+_MAJOR_VERSION = '2'
+_MINOR_VERSION = '0'
 _PATCH_VERSION = '0'
 
 __version__ = '.'.join([

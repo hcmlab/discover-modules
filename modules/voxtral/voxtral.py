@@ -3,256 +3,209 @@
 Author:
     Tobias Hallmen <tobias.hallmen@uni-a.de>
 Date:
-    11.08.2025
+    11.08.2025, updated 14.12.2026 (Voxtral Realtime)
 
 """
 
 from discover_utils.interfaces.server_module import Processor
 from discover_utils.utils.log_utils import log
-import sys
-
 
 INPUT_ID = "audio"
 OUTPUT_ID = "transcript"
 
+MODELS = {
+    'voxtral-mini-4b-realtime': 'mistralai/Voxtral-Mini-4B-Realtime-2602',
+    'voxtral-mini-3b': 'mistralai/Voxtral-Mini-3B-2507',
+    # ~55 GB VRAM, does not fit a 24 GB GPU; deliberately not offered in the .trainer list
+    'voxtral-small-24b': 'mistralai/Voxtral-Small-24B-2507',
+}
+
 # Setting defaults
-_default_options = {"model": "mistralai/Voxtral-Mini-3B-2507", 'language': None, 'compute_type': 'bfloat16', 'verbose': False}
+_default_options = {
+    'model': 'voxtral-mini-4b-realtime',
+    'language': 'auto',
+    'prompt': '',
+    'transcription_delay_ms': '480',
+    'compute_type': 'bfloat16',
+    'verbose': False,
+}
 
-# Voxtral:
-# Natively multilingual: Automatic language detection and state-of-the-art performance in the world’s most widely used languages
-# (English, Spanish, French, Portuguese, Hindi, German, Dutch, Italian)
-
-# apparently it is using WhisperTokenizer, so maybe supported language codes are identical, cf. whisperx/alignment.py
-# DEFAULT_ALIGN_MODELS_TORCH.keys() | DEFAULT_ALIGN_MODELS_HF.keys() | {None} ==
-# {'nl', 'tr', 'es', 'cs', 'de', 'en', 'ko', 'zh', 'he', 'fr', 'ca', 'ru', 'el', 'uk', 'fi', 'it', 'pt', 'ar', 'ur',
-# 'te', 'fa', None, 'hu', 'vi', 'hi', 'pl', 'da', 'ja', 'sk', 'sl', 'hr'}
+TARGET_SAMPLE_RATE = 16000
+CHUNK_SECONDS = 1800  # 30 min windows (3B/24B transcription limit), 15 s overlap
+OVERLAP_SECONDS = 15
 
 
-# TODO: add log infos, 
 class Voxtral(Processor):
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         self.options = _default_options | self.options
-        
+
         import torch
-        
+
         if torch.cuda.is_available():
             self.device = 'cuda'
         else:
             raise ValueError("No CUDA enabled GPU found - aborting")
-        
+
         # set dtypes
         if self.options['compute_type'] == 'bfloat16':
             self.options['compute_type'] = torch.bfloat16
         elif self.options['compute_type'] == 'float16':
             self.options['compute_type'] = torch.float16
         else:
-            raise ValueError(f'Unsupported compute_type {self.options['compute_type']}')
+            raise ValueError(f"Unsupported compute_type {self.options['compute_type']}")
 
-        # expand string shorthands
-        if self.options['language'] == 'auto':
+        # expand string shorthands; full Hugging Face repo ids are passed through unchanged
+        if self.options['language'] in ('auto', '', None):
             self.options['language'] = None
-        if self.options['model'] == 'voxtral-mini-3b':
-            self.options['model'] = 'mistralai/Voxtral-Mini-3B-2507'
-        elif self.options['model'] == 'voxtral-small-24b':
-            self.options['model'] = 'mistralai/Voxtral-Small-24B-2507'
-        
+        self.options['model'] = MODELS.get(self.options['model'], self.options['model'])
+        self.realtime = 'realtime' in self.options['model'].lower()
+
+        self.options['prompt'] = (self.options['prompt'] or '').strip()
+        self.options['transcription_delay_ms'] = int(self.options['transcription_delay_ms'])
+        self.options['verbose'] = str(self.options['verbose']).lower() == 'true'
+
+        if self.realtime:
+            if self.options['language'] is not None:
+                log(f"Note: {self.options['model']} detects the language itself, option language="
+                    f"{self.options['language']} is ignored")
+            if self.options['prompt']:
+                log(f"Note: {self.options['model']} does not accept prompts/context, option prompt is ignored")
+        else:
+            if self.options['transcription_delay_ms'] != int(_default_options['transcription_delay_ms']):
+                log(f"Note: transcription_delay_ms only applies to the realtime model, ignored for {self.options['model']}")
+            if self.options['prompt'] and self.options['language'] is not None:
+                log('Note: with a prompt the model runs in instruction (chat) mode, where the language option '
+                    'is ignored; mention the language in the prompt instead')
+
         self.session_manager = None
         self.length = None
 
-    def process_data(self, ds_manager) -> dict:
-        from transformers import VoxtralForConditionalGeneration, AutoProcessor
+    def _load_model(self, cls):
         import torch
+        try:
+            log(f"Loading {self.options['model']} in {self.options['compute_type']}..")
+            return cls.from_pretrained(self.options['model'], dtype=self.options['compute_type'], device_map=self.device)
+        except ValueError:  # TODO: cant test this, dont have old enough GPU
+            log(f'Your device {self.device} does not support {self.options["compute_type"]} - fallback to float16')
+            self.options['compute_type'] = torch.float16
+            return cls.from_pretrained(self.options['model'], dtype=self.options['compute_type'], device_map=self.device)
+
+    def _realtime_inputs(self, processor, audio):
+        """Offline (whole-chunk) request for Voxtral Realtime with a configurable transcription delay."""
+        from mistral_common.protocol.transcription.request import StreamingMode, TranscriptionRequest
+        from mistral_common.tokens.tokenizers.audio import Audio
+        from transformers import BatchFeature
+
+        delay = self.options['transcription_delay_ms']
+        audio_obj = Audio(audio_array=audio, sampling_rate=TARGET_SAMPLE_RATE, format='wav')
+        request = TranscriptionRequest(audio=audio_obj.to_base64('wav'), streaming=StreamingMode.OFFLINE,
+                                       language=None, target_streaming_delay_ms=delay)
+        tokenized = processor.tokenizer.tokenizer.encode_transcription(request)
+        text = processor.tokenizer([tokenized.tokens], padding=True, add_special_tokens=False)
+        features = processor.feature_extractor([a.audio_array for a in tokenized.audios], center=True,
+                                               sampling_rate=TARGET_SAMPLE_RATE, padding=True)
+        num_delay_tokens = processor.mistral_common_audio_config.get_num_delay_tokens(delay)
+        return BatchFeature(data={**text, **features, 'num_delay_tokens': num_delay_tokens}, tensor_type='pt')
+
+    def _transcribe_chunk(self, model, processor, audio):
+        import math
+        import torch
+        if self.realtime:
+            inputs = self._realtime_inputs(processor, audio)
+            # one output token per 80 ms of audio (mostly padding): generate exactly up to the end of the audio
+            n_audio_tokens = math.ceil(inputs['input_features'].shape[-1] / model.config.audio_length_per_tok)
+            gen_kwargs = {'max_length': n_audio_tokens}
+        elif self.options['prompt']:
+            from mistral_common.tokens.tokenizers.audio import Audio
+            audio_b64 = Audio(audio_array=audio, sampling_rate=TARGET_SAMPLE_RATE, format='wav').to_base64('wav')
+            conversation = [{'role': 'user', 'content': [
+                {'type': 'audio', 'base64': audio_b64},
+                {'type': 'text', 'text': self.options['prompt']},
+            ]}]
+            inputs = processor.apply_chat_template(conversation)
+            gen_kwargs = {'max_new_tokens': self._max_new_tokens(audio)}
+        else:
+            inputs = processor.apply_transcription_request(
+                language=[self.options['language']], audio=[audio], format=['wav'],
+                sampling_rate=TARGET_SAMPLE_RATE, model_id=self.options['model'])
+            gen_kwargs = {'max_new_tokens': self._max_new_tokens(audio)}
+
+        inputs = inputs.to(self.device, dtype=self.options['compute_type'])
+        with torch.inference_mode():
+            outputs = model.generate(**inputs, do_sample=False, **gen_kwargs)
+        if not self.realtime:
+            outputs = outputs[:, inputs['input_ids'].shape[1]:]
+        return processor.batch_decode(outputs, skip_special_tokens=True)[0].strip()
+
+    @staticmethod
+    def _max_new_tokens(audio):
+        # generous upper bound: ~8 text tokens per second of audio (fast speech is ~4-5)
+        return max(256, int(len(audio) / TARGET_SAMPLE_RATE * 8))
+
+    def _make_chunks(self, n_samples):
+        """(start, end) sample ranges of <= CHUNK_SECONDS with OVERLAP_SECONDS overlap; last chunk >= 2*overlap."""
+        size, overlap = CHUNK_SECONDS * TARGET_SAMPLE_RATE, OVERLAP_SECONDS * TARGET_SAMPLE_RATE
+        chunks, start = [], 0
+        while True:
+            end = min(start + size, n_samples)
+            chunks.append((start, end))
+            if end >= n_samples:
+                break
+            start = end - overlap
+            if n_samples - start < 2 * overlap:  # avoid a tiny final chunk
+                start = max(0, n_samples - 2 * overlap)
+        return chunks
+
+    def process_data(self, ds_manager) -> dict:
+        import numpy as np
+        from transformers import AutoProcessor
 
         self.session_manager = self.get_session_manager(ds_manager)
         meta_data = self.session_manager.input_data[INPUT_ID].meta_data
         self.length = meta_data.duration if meta_data.duration else meta_data.num_samples / meta_data.sample_rate
-        input_audio = self.session_manager.input_data[INPUT_ID].data
-        
-        log('Loading Audio Processor..')
-        processor = AutoProcessor.from_pretrained(self.options['model'])
+        input_audio = np.asarray(self.session_manager.input_data[INPUT_ID].data, dtype=np.float32)
 
-        try:
-            log(f'Loading Model in {self.options['compute_type']}..')
-            model = VoxtralForConditionalGeneration.from_pretrained(self.options['model'], torch_dtype=self.options['compute_type'], device_map=self.device)
-        except ValueError:  # TODO: cant test this, dont have old enough GPU
-            log(f'Your device {self.device} does not support {self.options["compute_type"]} - fallback to float16')
-            self.options['compute_type'] = torch.float16
-            model = VoxtralForConditionalGeneration.from_pretrained(self.options['model'], torch_dtype=self.options['compute_type'], device_map=self.device)
+        # down-mix to mono (DISCOVER audio is (samples, channels))
+        if input_audio.ndim > 1:
+            ch_axis = int(np.argmin(input_audio.shape))
+            input_audio = input_audio.mean(axis=ch_axis)
 
         # Resample audio to 16kHz if needed (Voxtral requirement)
-        target_sample_rate = 16000
-        if meta_data.sample_rate != target_sample_rate:
+        if meta_data.sample_rate != TARGET_SAMPLE_RATE:
             import librosa
-            input_audio = librosa.resample(
-                input_audio.astype(float), 
-                orig_sr=meta_data.sample_rate, 
-                target_sr=target_sample_rate
-            )
+            input_audio = librosa.resample(input_audio, orig_sr=meta_data.sample_rate, target_sr=TARGET_SAMPLE_RATE)
             if self.options['verbose']:
-                log(f'Resampled audio from {meta_data.sample_rate}Hz to {target_sample_rate}Hz')
-            sample_rate = target_sample_rate
-        else:
-            sample_rate = meta_data.sample_rate
+                log(f'Resampled audio from {meta_data.sample_rate}Hz to {TARGET_SAMPLE_RATE}Hz')
 
-        # Create 30-minute chunks with 15s overlap for long audio processing
-        chunk_size = 1800 * sample_rate  # 30 minutes (1800 seconds)
-        overlap_size = 15 * sample_rate  # 15 seconds overlap
-        
-        chunks = []
-        chunk_info = []
-        
-        # Generate overlapping chunks
-        start = 0
-        chunk_idx = 0
-        while start < len(input_audio):
-            end = min(start + chunk_size, len(input_audio))
-            
-            # Check if current chunk already reaches the end
-            if end >= len(input_audio):
-                # Current chunk covers everything, no need for additional chunks
-                chunk_audio = input_audio[start:end]
-                chunks.append(chunk_audio)
-                start_time = start / sample_rate
-                end_time = end / sample_rate
-                chunk_info.append({
-                    'chunk_idx': chunk_idx,
-                    'start_time': start_time,
-                    'end_time': end_time,
-                    'duration': (end - start) / sample_rate
-                })
-                if self.options['verbose']:
-                    log(f'Created final chunk {chunk_idx}: {start_time:.1f}s - {end_time:.1f}s ({len(chunk_audio)/sample_rate:.1f}s)')
-                break
-            
-            # Check if the next chunk would be too small
-            next_start = start + chunk_size - overlap_size
-            next_end = min(next_start + chunk_size, len(input_audio))
-            next_chunk_duration = (next_end - next_start) / sample_rate
-            
-            if next_start < len(input_audio) and next_chunk_duration < (2 * overlap_size / sample_rate):
-                # Next chunk would be too small, extend current chunk or create properly sized final chunk
-                if (len(input_audio) - start) <= chunk_size:
-                    # Extend current chunk to cover everything
-                    end = len(input_audio)
-                    chunk_audio = input_audio[start:end]
-                    chunks.append(chunk_audio)
-                    start_time = start / sample_rate
-                    end_time = end / sample_rate
-                    chunk_info.append({
-                        'chunk_idx': chunk_idx,
-                        'start_time': start_time,
-                        'end_time': end_time,
-                        'duration': (end - start) / sample_rate
-                    })
-                    if self.options['verbose']:
-                        log(f'Created extended final chunk {chunk_idx}: {start_time:.1f}s - {end_time:.1f}s ({len(chunk_audio)/sample_rate:.1f}s)')
-                    break
-                else:
-                    # Create current chunk normally, then create properly sized final chunk
-                    chunk_audio = input_audio[start:end]
-                    chunks.append(chunk_audio)
-                    start_time = start / sample_rate
-                    end_time = end / sample_rate
-                    chunk_info.append({
-                        'chunk_idx': chunk_idx,
-                        'start_time': start_time,
-                        'end_time': end_time,
-                        'duration': (end - start) / sample_rate
-                    })
-                    if self.options['verbose']:
-                        log(f'Created chunk {chunk_idx}: {start_time:.1f}s - {end_time:.1f}s ({len(chunk_audio)/sample_rate:.1f}s)')
-                    
-                    # Create final chunk starting earlier to ensure it's at least 2*overlap_size
-                    chunk_idx += 1
-                    min_chunk_duration = 2 * overlap_size / sample_rate
-                    final_start = max(0, len(input_audio) - min_chunk_duration * sample_rate)
-                    final_start = min(final_start, end - overlap_size)  # Ensure some overlap with previous chunk
-                    final_start = int(final_start)  # Convert to integer for slicing
-                    
-                    final_chunk_audio = input_audio[final_start:len(input_audio)]
-                    chunks.append(final_chunk_audio)
-                    
-                    final_start_time = final_start / sample_rate
-                    final_end_time = len(input_audio) / sample_rate
-                    chunk_info.append({
-                        'chunk_idx': chunk_idx,
-                        'start_time': final_start_time,
-                        'end_time': final_end_time,
-                        'duration': len(final_chunk_audio) / sample_rate
-                    })
-                    if self.options['verbose']:
-                        log(f'Created final chunk {chunk_idx}: {final_start_time:.1f}s - {final_end_time:.1f}s ({len(final_chunk_audio)/sample_rate:.1f}s)')
-                    break
-            
-            chunk_audio = input_audio[start:end]
-            
-            # Store chunk with timing info
-            chunks.append(chunk_audio)
-            start_time = start / sample_rate
-            end_time = end / sample_rate
-            chunk_info.append({
-                'chunk_idx': chunk_idx,
-                'start_time': start_time,
-                'end_time': end_time,
-                'duration': (end - start) / sample_rate
-            })
-            
-            log(f'Created chunk {chunk_idx}: {start_time:.1f}s - {end_time:.1f}s ({len(chunk_audio)/sample_rate:.1f}s)')
-            
-            # Move to next chunk with overlap
-            if end >= len(input_audio):
-                break
-            start += chunk_size - overlap_size
-            chunk_idx += 1
-        
-        # Process all chunks
-        log(f'Processing {len(chunks)} chunks...')
+        if self.options['verbose']:
+            peak = float(np.max(np.abs(input_audio))) if input_audio.size else 0.0
+            rms = float(np.sqrt(np.mean(input_audio ** 2))) if input_audio.size else 0.0
+            log(f'Input level: peak {peak:.4f}, rms {rms:.4f}')
+
+        log('Loading Audio Processor..')
+        processor = AutoProcessor.from_pretrained(self.options['model'])
+        if self.realtime:
+            from transformers import VoxtralRealtimeForConditionalGeneration as ModelCls
+        else:
+            from transformers import VoxtralForConditionalGeneration as ModelCls
+        model = self._load_model(ModelCls)
+
+        chunks = self._make_chunks(len(input_audio))
+        mode = 'realtime model, offline' if self.realtime else ('instruction mode' if self.options['prompt'] else 'transcription mode')
+        log(f'Processing {len(chunks)} chunk(s) ({mode})...')
         transcriptions = []
-        
-        for i, chunk_audio in enumerate(chunks):
-            log(f'Transcribing chunk {i+1}/{len(chunks)}...')
-            
-            # Create format list based on file extension
-            format_ext = meta_data.file_path.suffix[1:] if meta_data.file_path.suffix else 'wav'
-            
-            inputs = processor.apply_transcription_request(
-                language=[self.options['language']], 
-                audio=[chunk_audio], 
-                format=[format_ext],
-                sampling_rate=sample_rate,  # Use the (possibly resampled) sample rate
-                model_id=self.options['model']
-            )
-            inputs = inputs.to(self.device, dtype=self.options['compute_type'])
-            
-            outputs = model.generate(**inputs, max_new_tokens=torch.inf)
-            chunk_transcript = processor.batch_decode(outputs[:, inputs.input_ids.shape[1]:], skip_special_tokens=True)[0]
-            
-            transcriptions.append({
-                'chunk_idx': i,
-                'start_time': chunk_info[i]['start_time'],
-                'end_time': chunk_info[i]['end_time'],
-                'text': chunk_transcript.strip()
-            })
-            
+        for i, (s, e) in enumerate(chunks):
+            log(f'Transcribing chunk {i + 1}/{len(chunks)}: {s / TARGET_SAMPLE_RATE:.1f}s - {e / TARGET_SAMPLE_RATE:.1f}s')
+            text = self._transcribe_chunk(model, processor, input_audio[s:e])
+            transcriptions.append({'chunk_idx': i, 'start_time': s / TARGET_SAMPLE_RATE,
+                                   'end_time': e / TARGET_SAMPLE_RATE, 'text': text})
             if self.options['verbose']:
-                log(f'Chunk {i}: "{chunk_transcript}"')
-        
-        # Stitch transcriptions together
+                log(f'Chunk {i}: "{text}"')
+
         if len(chunks) > 1:
             log('Stitching chunks together...')
-        stitched_text = self._stitch_transcriptions(transcriptions)
-        
-        # For debugging: also return detailed chunk information
-        debug_info = {
-            'total_chunks': len(chunks),
-            'chunk_size': chunk_size / sample_rate,
-            'overlap_size': overlap_size / sample_rate,
-            'transcriptions': transcriptions,
-            'stitched_text': stitched_text
-        }
-        
-        return stitched_text
+        return self._stitch_transcriptions(transcriptions)
 
     def _stitch_transcriptions(self, transcriptions):
         """Stitch overlapping transcriptions together using word-based overlap detection."""
@@ -274,7 +227,7 @@ class Voxtral(Processor):
                 # Check if last chunk duration is <= 2*overlap_size (30s for 15s overlap)
                 last_chunk = transcriptions[-1]
                 chunk_duration = last_chunk['end_time'] - last_chunk['start_time']
-                needs_special_treatment = chunk_duration <= (2 * 15)  # 2 * overlap_size
+                needs_special_treatment = chunk_duration <= 2 * OVERLAP_SECONDS
                 if self.options['verbose']:
                     log(f'Final chunk duration: {chunk_duration:.1f}s, needs special treatment: {needs_special_treatment}')
             else:
@@ -376,42 +329,6 @@ class Voxtral(Processor):
         
         return best_match.strip() if best_match else None
     
-    def _calculate_word_similarity(self, words1, words2):
-        """Calculate similarity between two word sequences."""
-        if len(words1) != len(words2):
-            return 0
-        
-        if not words1:
-            return 1
-        
-        # Simple word-by-word similarity
-        matches = 0
-        for w1, w2 in zip(words1, words2):
-            # Exact match
-            if w1.lower() == w2.lower():
-                matches += 1
-            # Partial match for similar words
-            elif self._words_similar(w1, w2):
-                matches += 0.5
-        
-        return matches / len(words1)
-    
-    def _words_similar(self, word1, word2):
-        """Check if two words are similar (handles minor transcription differences)."""
-        w1, w2 = word1.lower(), word2.lower()
-        
-        # Same length words with small differences
-        if len(w1) == len(w2) and len(w1) > 3:
-            diff_count = sum(c1 != c2 for c1, c2 in zip(w1, w2))
-            return diff_count <= 1
-        
-        # Different length but similar
-        if abs(len(w1) - len(w2)) == 1 and max(len(w1), len(w2)) > 3:
-            shorter, longer = (w1, w2) if len(w1) < len(w2) else (w2, w1)
-            return shorter in longer
-        
-        return False
-
     def to_output(self, data: str):
         # convert to milliseconds
         # from, to, text, conf

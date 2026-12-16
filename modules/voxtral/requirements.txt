@@ -1,6 +1,6 @@
 hcai-discover-utils
-mistral-common[audio]>=1.8.1
-transformers>=4.54.0
+mistral-common[audio]>=1.9.0
+transformers>=5.2.0
 librosa
 torch
 accelerate

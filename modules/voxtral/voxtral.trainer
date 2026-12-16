@@ -1,9 +1,9 @@
 <?xml version="1.0" ?>
 <trainer ssi-v="5">
     <info trained="true" seed="1234"/>
-	<meta backend="nova-server" category="Transcript" description="Transcribes audio of up to 30 minutes using Voxtral. Note that 3B requires ~11GB VRAM, 24B ~55GB VRAM." is_iterable="False">
+	<meta backend="nova-server" category="Transcript" description="Transcribes audio with Voxtral (default: Voxtral Mini 4B Realtime 2602, run offline on whole recordings). Needs a CUDA GPU with >=16 GB VRAM (4B) or ~11 GB (3B)." is_iterable="False">
 	    <io type="input" id="audio" data="stream:Audio" default_value="audio"/>
 	    <io type="output" id="transcript" data="annotation:Free" default_value="transcript"/>
 	</meta>
-    <model create="Voxtral" script="voxtral.py" optstr="{model:LIST:voxtral-mini-3b,voxtral-small-24b};{language:LIST:auto,en,de,ar,ca,cs,da,el,es,fa,fi,fr,he,hi,hr,hu,it,ja,ko,nl,pl,pt,ru,sk,sl,te,tr,uk,ur,vi,zh};{compute_type:LIST:bfloat16,float16};{verbose:BOOL:False}"/>
+    <model create="Voxtral" script="voxtral.py" optstr="{model:LIST:voxtral-mini-4b-realtime,voxtral-mini-3b};{language:LIST:auto,en,de,ar,ca,cs,da,el,es,fa,fi,fr,he,hi,hr,hu,it,ja,ko,nl,pl,pt,ru,sk,sl,te,tr,uk,ur,vi,zh};{prompt:STRING:};{transcription_delay_ms:LIST:480,80,160,240,320,400,560,640,720,800,880,960,1040,1120,1200,2400};{compute_type:LIST:bfloat16,float16};{verbose:BOOL:False}"/>
 </trainer>
