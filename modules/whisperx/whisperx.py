@@ -12,16 +12,16 @@ INPUT_ID = "audio"
 OUTPUT_ID = "transcript"
 
 # Setting defaults
-_default_options = {"model": "tiny", "alignment_mode": "segment", "batch_size": 16, 'language': None, 'compute_type': 'float16', 'vad_onset': 0.500, 'vad_offset': 0.363}
+_default_options = {"model": "base", "alignment_mode": "segment", "batch_size": 16, 'language': None, 'compute_type': 'float16', 'vad_onset': 0.500, 'vad_offset': 0.363, 'initial_prompt': ''}
 
 # supported language codes, cf. whisperx/alignment.py
-# DEFAULT_ALIGN_MODELS_TORCH.keys() | DEFAULT_ALIGN_MODELS_HF.keys() | {None} ==
-# {'nl', 'tr', 'es', 'cs', 'de', 'en', 'ko', 'zh', 'he', 'fr', 'ca', 'ru', 'el', 'uk', 'fi', 'it', 'pt', 'ar', 'ur',
-# 'te', 'fa', None, 'hu', 'vi', 'hi', 'pl', 'da', 'ja', 'sk', 'sl', 'hr'}
+# DEFAULT_ALIGN_MODELS_TORCH.keys() | DEFAULT_ALIGN_MODELS_HF.keys() | {None} (whisperx 3.8.6) ==
+# {'ar', 'ca', 'cs', 'da', 'de', 'el', 'en', 'es', 'eu', 'fa', 'fi', 'fr', 'gl', 'he', 'hi', 'hr', 'hu', 'id', 'it',
+#  'ja', 'ka', 'ko', 'lv', 'ml', 'nl', 'nn', 'no', 'pl', 'pt', 'ro', 'ru', 'sk', 'sl', 'sv', 'te', 'tl', 'tr', 'uk',
+#  'ur', 'vi', 'zh', None}
 
 # TODO: add log infos, 
 #  add whisperx' diarisation? no, it's just pyannote
-#  apparently whisperx is also a dead project by now (october 2024)
 class WhisperX(Processor):
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
@@ -49,8 +49,8 @@ class WhisperX(Processor):
         # expand string shorthands
         if self.options['language'] == 'auto':
             self.options['language'] = None
-        if self.options['model'] == 'large-v3-turbo':
-            self.options['model'] = 'deepdml/faster-whisper-large-v3-turbo-ct2'
+        # free-text Whisper prompt (prepended to every 30 s window); empty = no prompt
+        self.options['initial_prompt'] = str(self.options['initial_prompt'] or '').strip() or None
         
         self.device = None
         self.session_manager = None
@@ -81,9 +81,12 @@ class WhisperX(Processor):
         import warnings
         warnings.filterwarnings("ignore", message="Model was trained with")
         warnings.filterwarnings("ignore", message="Lightning automatically upgraded")
+        warnings.filterwarnings("ignore", message="TensorFloat-32")
         import logging
         logging.getLogger("pytorch_lightning.utilities.migration").setLevel(logging.ERROR)
         logging.getLogger("lightning_fabric.utilities.cloud_io").setLevel(logging.ERROR)
+        logging.getLogger("lightning.pytorch.utilities.migration").setLevel(logging.ERROR)
+        logging.getLogger("lightning.fabric.utilities.cloud_io").setLevel(logging.ERROR)
 
         self.device = "cuda" if torch.cuda.is_available() else "cpu"
         self.session_manager = self.get_session_manager(ds_manager)
@@ -93,15 +96,19 @@ class WhisperX(Processor):
         audio = whisperx.load_audio(input_audio.meta_data.file_path)
 
         # transcribe with original whisper
+        load_kwargs = dict(language=self.options['language'],
+                           asr_options={'initial_prompt': self.options['initial_prompt']},
+                           vad_options={'vad_onset': self.options['vad_onset'], 'vad_offset': self.options['vad_offset']})
+        if self.options['initial_prompt']:
+            print(f"Using initial prompt: {self.options['initial_prompt']!r}")
         try:
             model = whisperx.load_model(self.options["model"], self.device, compute_type=self.options['compute_type'],
-                                        language=self.options['language'], vad_options={'vad_onset': self.options['vad_onset'], 'vad_offset': self.options['vad_offset']})
+                                        **load_kwargs)
         except ValueError:
             print(f'Your device {self.device} does not support {self.options["compute_type"]} - fallback to float32')
             sys.stdout.flush()
-            model = whisperx.load_model(self.options["model"], self.device, compute_type='float32',
-                                        language=self.options['language'], vad_options={'vad_onset': self.options['vad_onset'], 'vad_offset': self.options['vad_offset']})
-            
+            model = whisperx.load_model(self.options["model"], self.device, compute_type='float32', **load_kwargs)
+
         result = model.transcribe(audio, batch_size=self.options["batch_size"])
 
         # delete model if low on GPU resources
