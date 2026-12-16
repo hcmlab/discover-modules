@@ -45,7 +45,7 @@ The integration code in this repository is licensed under the [GNU General Publi
 |---|---|---|
 | blazeface | Apache 2.0 | Yes |
 | blazepose | Apache 2.0 | Yes |
-| crisperwhisper | CC BY-NC 4.0 | No |
+| crisperwhisper | Nyra Health Non-Commercial Research License (weights), MIT (code) | No |
 | diarisation | MIT / Apache 2.0 (gated models) | Yes |
 | emonet | CC BY-NC-ND 4.0 | No |
 | emotiefflib | Apache 2.0 | Yes (weights trained on research-only AffectNet, check use case) |
@@ -57,6 +57,7 @@ The integration code in this repository is licensed under the [GNU General Publi
 | libreface | USC Research License | No (research/education only) |
 | openface3 | unstated (research release) | No (treat as research-only until upstream clarifies) |
 | opensmile | audEERING Research License | No (requires paid license) |
+| qwen3_asr | Apache 2.0 | Yes |
 | rbdm | CC BY-NC-ND 4.0 | No |
 | sentiment | Apache 2.0 | Yes |
 | synchrony | - | - |
