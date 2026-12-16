@@ -1,0 +1,9 @@
+<?xml version="1.0" ?>
+<trainer ssi-v="5">
+    <info trained="true" seed="1234"/>
+	<meta backend="nova-server" category="Transcript" description="Transcribes audio with Qwen3-ASR (30 languages, auto-detection or forced language). Word-level timestamps via Qwen3-ForcedAligner-0.6B for the languages it supports." is_iterable="False">
+	    <io type="input" id="audio" data="stream:Audio" default_value="audio"/>
+	    <io type="output" id="transcript" data="annotation:Free" default_value="transcript"/>
+	</meta>
+    <model create="Qwen3ASR" script="qwen3_asr.py" optstr="{model:LIST:1.7b,0.6b};{language:LIST:auto,ar,yue,zh,cs,da,nl,en,fil,fi,fr,de,el,hi,hu,id,it,ja,ko,mk,ms,fa,pl,pt,ro,ru,es,sv,th,tr,vi};{context:STRING:}"/>
+</trainer>

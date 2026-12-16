@@ -1,0 +1,5 @@
+hcai-discover-utils
+transformers>=5.13.0
+torch
+accelerate
+soxr
