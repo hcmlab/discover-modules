@@ -48,6 +48,10 @@ _ALIGNER_MODEL = "Qwen/Qwen3-ForcedAligner-0.6B-hf"
 # The forced aligner supports up to 5 minutes of audio per call; chunk the
 # audio below that limit (also keeps generation lengths reasonable).
 _MAX_CHUNK_SECONDS = 240
+# chunks end at the quietest 100 ms frame within the last _CUT_SEARCH_SECONDS before the limit (a speech pause),
+# so no word is cut in half (same idea as the qwen-asr package's split_audio_into_chunks)
+_CUT_SEARCH_SECONDS = 20
+_CUT_FRAME_SECONDS = 0.1
 _TARGET_SAMPLE_RATE = 16000
 
 # Transcripts without sentence punctuation would otherwise become a single
@@ -141,7 +145,7 @@ class Qwen3ASR(Processor):
         start = 0
         chunk_idx = 0
         while start < len(audio):
-            end = min(start + chunk_samples, len(audio))
+            end = self._cut_point(audio, start, chunk_samples)
             chunk_start = start / _TARGET_SAMPLE_RATE
             chunk_end = end / _TARGET_SAMPLE_RATE
             log(f"Transcribing chunk {chunk_idx + 1} ({chunk_start:.1f}s - {chunk_end:.1f}s)")
@@ -164,6 +168,19 @@ class Qwen3ASR(Processor):
         if not results:
             log("Audio is empty - no transcription")
         return results
+
+    @staticmethod
+    def _cut_point(audio, start, chunk_samples):
+        """End of the chunk starting at `start`: the quietest frame shortly before the size limit, or the audio end."""
+        limit = start + chunk_samples
+        if limit >= len(audio):
+            return len(audio)
+        frame = int(_CUT_FRAME_SECONDS * _TARGET_SAMPLE_RATE)
+        lo = max(start + frame, limit - _CUT_SEARCH_SECONDS * _TARGET_SAMPLE_RATE)
+        window = audio[lo:limit]
+        n = len(window) // frame
+        energy = (window[:n * frame].reshape(n, frame) ** 2).mean(axis=1)
+        return lo + int(np.argmin(energy)) * frame + frame // 2
 
     def _load_asr(self):
         if self._asr is not None:

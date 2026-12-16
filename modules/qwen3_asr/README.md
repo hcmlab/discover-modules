@@ -40,8 +40,9 @@ and the transcript is written as sentence-level annotation segments with timing.
 - Uses the transformers-native `-hf` checkpoints. In our held-out tests (AMI en, BeMaTaC de) they transcribed more
   accurately than the `qwen-asr` package with the same weights (fewer substitutions/deletions, more fillers kept).
 - Audio is processed in chunks of at most 240s so that the forced aligner
-  (which supports at most 5 minutes of audio per call) can be applied. Chunk
-  boundaries are fixed, not silence-aware.
+  (which supports at most 5 minutes of audio per call) can be applied. Each chunk
+  ends at the quietest 100 ms within the last 20 s before the limit (a speech pause),
+  so words are not cut at chunk boundaries.
 - Transcripts are segmented at sentence-final punctuation; segments longer
   than 30s (e.g. transcripts without punctuation) are split at word
   boundaries. When the language is forced, that language is used for word
@@ -69,6 +70,14 @@ The output of the model:
   `(start, end, text, score)` in milliseconds with a constant score of 1.0
   (the forced aligner does not provide confidences). Sentence-level segments
   when word alignment succeeded, otherwise one segment per audio chunk.
+
+## Changelog
+
+### 1.0.1
+- Chunk boundaries are placed in speech pauses (quietest 100 ms within 20 s before the 240 s limit) instead of fixed cuts.
+
+### 1.0.0
+- Initial module: Qwen3-ASR 1.7B/0.6B (transformers-native), Qwen3-ForcedAligner timestamps, `context` option.
 
 ## Examples
 
