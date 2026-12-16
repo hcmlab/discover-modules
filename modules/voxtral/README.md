@@ -1,11 +1,21 @@
 # Voxtral
 
-Speech-to-text with Mistral's open-weight Voxtral models. The module transcribes the whole recording and writes it as
-a single free annotation label spanning the session.
+Speech-to-text with Mistral's open-weight Voxtral models. The recording is split into speech chunks (Silero VAD,
+<= 60 s, cut only in pauses), transcribed in batches on the GPU, and written as one free annotation label per chunk
+(segment-level timestamps).
 
 * https://huggingface.co/mistralai/Voxtral-Mini-4B-Realtime-2602 (default)
 * https://huggingface.co/mistralai/Voxtral-Mini-3B-2507
 * https://mistral.ai/news/voxtral, https://arxiv.org/abs/2507.13264
+
+## Changes in 2.1.0
+
+- Long-audio handling rewritten: Silero VAD speech chunks of <= 60 s, transcribed in batches (`batch_size`, default 16)
+  instead of 30-minute windows stitched by text overlap. On a 58-min German dialogue recording (RTX 4090): realtime
+  model ~10x faster (22 min -> ~1.5 min, same WER within ~1 point); 3B model 58 min in 45 s, and its repetition loop
+  on long inputs (the old 30-min windows produced one sentence repeated ~2400 times) is gone.
+- Output is now one label per speech chunk with start/end time instead of a single label for the whole session.
+- New option `batch_size`; new dependency `silero-vad`.
 
 ## Changes in 2.0.0
 
@@ -37,9 +47,11 @@ a single free annotation label spanning the session.
       instructions only loosely, may translate/summarise/add remarks if the prompt invites it, ignores `language`
       (name the language in the prompt), and is somewhat less accurate than transcription mode. Always end the prompt
       with something like "Output only the transcript." In our tests (German therapy and dialect recordings) the
-      prompted output was usable and close to plain transcription mode, but it did **not** reliably add fillers
-      (ähm/äh) or backchannels (mhm) that the plain mode omitted - treat it as a soft style hint, not a guarantee of
-      verbatim transcripts. For strictly verbatim German/English transcripts see the `crisperwhisper` module.
+      prompted output was usable and close to plain transcription mode. **Experimental** (chat mode is not Mistral's
+      documented transcription path). Held-out test (AMI en / BeMaTaC de, human verbatim references): a verbatim prompt
+      raised filler recall from 0 % to 83 % in English, but only to 17-22 % in German; content WER unchanged. Without a
+      prompt neither Voxtral model writes fillers. For strictly verbatim German transcripts use `crisperwhisper`
+      (~77-91 % fillers).
     - `voxtral-mini-4b-realtime`: **not supported.** The open-weight realtime model has no text prompt, no context
       biasing and no language hint (it emits one token per 80 ms of audio, time-aligned, so a text prefix cannot be
       injected). The prompt is ignored (logged). Its output style is fixed (punctuated, cased, repetitions mostly
@@ -60,9 +72,12 @@ processor), not a module error. If a transcript looks too short, rerun with `mod
 
 - `compute_type`: `bfloat16` (default, recommended) or `float16`.
 
-- `verbose`: `True` logs resampling and per-chunk transcripts / stitching details; `False` (default) minimal logging.
+- `batch_size`: number of speech chunks transcribed in parallel (default `16`). 16 saturates an RTX 4090 (~95 % GPU
+  utilization, ~13 GB allocated by PyTorch; nvidia-smi shows more because PyTorch keeps freed memory reserved). If
+  several DISCOVER jobs share one GPU, use 4-8. Results are practically identical for any batch size.
 
-Long recordings are split into 30-minute windows with 15 s overlap and stitched by text overlap matching.
+- `verbose`: `True` logs resampling and per-chunk transcripts; `False` (default) minimal logging.
+
 A CUDA GPU is required.
 
 ## IO
@@ -71,7 +86,7 @@ A CUDA GPU is required.
 - `audio` (`Audio`): The input audio to transcribe
 
 ### Output
-- `transcript` (`FreeAnnotation`): one label covering the whole session with the transcription
+- `transcript` (`FreeAnnotation`): one label per speech chunk (<= 60 s) with its start/end time and transcription
 
 ## Hugging Face access
 

@@ -4,3 +4,4 @@ transformers>=5.2.0
 librosa
 torch
 accelerate
+silero-vad

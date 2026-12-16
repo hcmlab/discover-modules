@@ -5,5 +5,5 @@
 	    <io type="input" id="audio" data="stream:Audio" default_value="audio"/>
 	    <io type="output" id="transcript" data="annotation:Free" default_value="transcript"/>
 	</meta>
-    <model create="Voxtral" script="voxtral.py" optstr="{model:LIST:voxtral-mini-4b-realtime,voxtral-mini-3b};{language:LIST:auto,en,de,ar,ca,cs,da,el,es,fa,fi,fr,he,hi,hr,hu,it,ja,ko,nl,pl,pt,ru,sk,sl,te,tr,uk,ur,vi,zh};{prompt:STRING:};{transcription_delay_ms:LIST:480,80,160,240,320,400,560,640,720,800,880,960,1040,1120,1200,2400};{compute_type:LIST:bfloat16,float16};{verbose:BOOL:False}"/>
+    <model create="Voxtral" script="voxtral.py" optstr="{model:LIST:voxtral-mini-4b-realtime,voxtral-mini-3b};{language:LIST:auto,en,de,ar,ca,cs,da,el,es,fa,fi,fr,he,hi,hr,hu,it,ja,ko,nl,pl,pt,ru,sk,sl,te,tr,uk,ur,vi,zh};{prompt:STRING:};{transcription_delay_ms:LIST:480,80,160,240,320,400,560,640,720,800,880,960,1040,1120,1200,2400};{batch_size:STRING:16};{compute_type:LIST:bfloat16,float16};{verbose:BOOL:False}"/>
 </trainer>
